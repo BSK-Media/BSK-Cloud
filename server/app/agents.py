@@ -70,10 +70,14 @@ def installer_version(settings: Settings) -> str:
     return v if vtuple(v) else ""
 
 
+SELF_UPDATE_FROM = "1.4.0"  # starsze wersje po nieudanej podmianie plików (np. blokada antywirusa) zostawały wyłączone
+
+
 def update_offer(settings: Settings, agent_version: str) -> dict | None:
-    """Nowsza wersja programu w bsk-dane/instalator dla agenta w starszej wersji (z sumami SHA-256)."""
+    """Nowsza wersja programu w bsk-dane/instalator dla agenta w starszej wersji (z sumami SHA-256).
+    Wersjom sprzed 1.4.0 nie proponujemy — aktualizuje się je ręcznie (link instalacyjny)."""
     latest = installer_version(settings)
-    if not latest or not newer(latest, agent_version):
+    if not latest or not newer(latest, agent_version) or newer(SELF_UPDATE_FROM, agent_version or "0"):
         return None
     files = {}
     for name in UPDATE_FILES:

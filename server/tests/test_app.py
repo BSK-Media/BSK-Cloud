@@ -1232,14 +1232,32 @@ def test_agent_remote_control(app, admin):
     (inst / "bsk-backup-agent.exe").write_bytes(b"AGENT-1.4")
     (inst / "bsk-backup.exe").write_bytes(b"CLI-1.4")
     (inst / "version.txt").write_text("1.4.0\r\n")
-    upd = anon.get("/api/agent/config", headers=h).json()["update"]
-    assert upd["version"] == "1.4.0"
-    assert upd["files"]["bsk-backup-agent.exe"] == hashlib.sha256(b"AGENT-1.4").hexdigest()
-    assert anon.get("/api/agent/update/bsk-backup-agent.exe", headers=h).content == b"AGENT-1.4"
+    # 1.3.x nie dostaje automatycznej aktualizacji (po nieudanej podmianie zostawał wyłączony) — tylko ręcznie
+    assert anon.get("/api/agent/config", headers=h).json()["update"] is None
+    page = admin.get(f"/admin/devices/{dev['id']}").text
+    assert "zaktualizuj ręcznie" in page and "wymaga ręcznej aktualizacji do 1.4.0" in page and "exe.new" in page
+    assert "zaktualizuj ręcznie" in admin.get("/admin/devices").text
+    # 1.4.x: nowsza wersja proponowana raz; gdy po 15 min komputer nadal ma starą — nie proponujemy znowu
+    (inst / "bsk-backup-agent.exe").write_bytes(b"AGENT-1.5")
+    (inst / "version.txt").write_text("1.5.0\r\n")
+    h14 = {**h, "User-Agent": "BSK-Backup/1.4.0"}
+    upd = anon.get("/api/agent/config", headers=h14).json()["update"]
+    assert upd["version"] == "1.5.0"
+    assert upd["files"]["bsk-backup-agent.exe"] == hashlib.sha256(b"AGENT-1.5").hexdigest()
+    assert anon.get("/api/agent/update/bsk-backup-agent.exe", headers=h14).content == b"AGENT-1.5"
     assert anon.get("/api/agent/update/bsk-backup-agent.exe").status_code == 401
-    assert anon.get("/api/agent/update/..%2Fversion.txt", headers=h).status_code == 404
-    assert "aktualizacja do 1.4.0 czeka" in admin.get(f"/admin/devices/{dev['id']}").text
-    h_new = {**h, "User-Agent": "BSK-Backup/1.4.0"}
+    assert anon.get("/api/agent/update/..%2Fversion.txt", headers=h14).status_code == 404
+    assert "aktualizacja do 1.5.0 czeka" in admin.get(f"/admin/devices/{dev['id']}").text
+    assert anon.get("/api/agent/config", headers=h14).json()["update"]["version"] == "1.5.0"  # w ciągu 15 min — nadal
+    past = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+    app.state.db.run("UPDATE devices SET update_offered_at = ? WHERE id = ?", past, dev["id"])
+    assert anon.get("/api/agent/config", headers=h14).json()["update"] is None  # nie udało się — bez pętli
+    page = admin.get(f"/admin/devices/{dev['id']}").text
+    assert "aktualizacja nie powiodła się" in page and "Spróbuj automatycznie jeszcze raz" in page
+    tok_d = csrf_of(admin, f"/admin/devices/{dev['id']}")
+    admin.post(f"/admin/devices/{dev['id']}/retry-update", data={"csrf": tok_d})
+    assert anon.get("/api/agent/config", headers=h14).json()["update"]["version"] == "1.5.0"
+    h_new = {**h, "User-Agent": "BSK-Backup/1.5.0"}
     assert anon.get("/api/agent/config", headers=h_new).json()["update"] is None
 
     # alert: brak kontaktu od 4 dni -> jeden e-mail, kolejny dopiero po następnej przerwie
