@@ -2321,7 +2321,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/admin/devices", response_class=HTMLResponse)
     def admin_devices(request: Request):
         require_user(request, "admin")
-        return render(request, "admin_devices.html", devices=device_rows(), nav="devices")
+        return render(request, "admin_devices.html", devices=device_rows(), nav="devices",
+                      old_agent=lambda v: agents.newer(agents.SELF_UPDATE_FROM, v) and bool(agents.installer_version(settings)))
 
     backup_lock = threading.Lock()
 
@@ -2720,7 +2721,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             public_url=settings.public_url, install_link=link, installer_ready=installer_ready(),
             days=daily_backups(device_id), nav="devices", special=SPECIAL_FOLDERS,
             report=agents.parse_report(device["agent_report"]), latest_version=agents.installer_version(settings),
-            newer=agents.newer,
+            newer=agents.newer, stale_offer=(datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat(),
             chosen=[ln for ln in device["folders"].splitlines() if ln.startswith("@")],
             extra="\n".join(ln for ln in device["folders"].splitlines() if ln and not ln.startswith("@")),
         )
@@ -3760,10 +3761,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def agent_config(request: Request):
         """Ustawienia z panelu: foldery (pusta lista = ustawienia lokalne), synchronizacja, aktualizacja."""
         device = device_from_token(request)
+        offer = agents.update_offer(settings, device["agent_version"])
+        if offer:
+            if device["update_offered"] == offer["version"]:
+                # ta wersja była już proponowana: jeśli komputer po 15 min nadal ma starą, aktualizacja się nie udała —
+                # nie proponujemy jej znowu (program nie zamyka się przy każdym starcie); panel pokazuje ostrzeżenie
+                if (agents._age_days(device["update_offered_at"]) or 0) * 1440 > 15:
+                    offer = None
+            else:
+                db.run("UPDATE devices SET update_offered = ?, update_offered_at = ? WHERE id = ?",
+                       offer["version"], now_iso(), device["id"])
         return {"folders": [ln for ln in device["folders"].splitlines() if ln.strip()],
                 "lan_server": settings.lan_url,
                 "sync": device["sync_requested"] if device["sync_requested"] != device["sync_done"] else "",
-                "update": agents.update_offer(settings, device["agent_version"])}
+                "update": offer}
+
+    @app.post("/admin/devices/{device_id}/retry-update")
+    def device_retry_update(request: Request, device_id: int, csrf: str = Form("")):
+        check_csrf(request, csrf)
+        require_user(request, "admin")
+        db.run("UPDATE devices SET update_offered = '', update_offered_at = NULL WHERE id = ?", device_id)
+        flash(request, "Program spróbuje zaktualizować się automatycznie przy najbliższym połączeniu.")
+        return RedirectResponse(f"/admin/devices/{device_id}", 303)
 
     @app.post("/api/agent/report")
     async def agent_report(request: Request):
