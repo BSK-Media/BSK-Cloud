@@ -5,7 +5,7 @@
 {% block content %}
 <div class="agent-shortcuts mb">
   <a class="kpi" href="/admin/agent/maile"><div class="label">{{ ui.icon("message") }}Gotowe e-maile</div><div class="value">{{ agent_counts.mails }}</div><div class="hint">czekają na Ciebie</div></a>
-  <a class="kpi" href="/admin/agent/strony"><div class="label">{{ ui.icon("chart") }}Strony klientów</div><div class="value">{{ ov.sites - ov.leads }}</div><div class="hint">{% if agent_counts.down %}<span class="danger">{{ agent_counts.down }} nie działa</span>{% else %}wszystkie działają{% endif %}</div></a>
+  <a class="kpi" href="/admin/agent/strony"><div class="label">{{ ui.icon("chart") }}Strony klientów</div><div class="value">{{ ov.sites }}</div><div class="hint">{% if agent_counts.down %}<span class="danger">{{ agent_counts.down }} nie działa</span>{% else %}wszystkie działają{% endif %}</div></a>
   <a class="kpi" href="/admin/agent/firmy"><div class="label">{{ ui.icon("search") }}Nowe firmy</div><div class="value">{{ ov.leads }}</div><div class="hint">{{ ov.day.leads }} z ostatniej doby</div></a>
   <a class="kpi" href="/admin/agent/siec"><div class="label">{{ ui.icon("network") }}Sieć biurowa</div><div class="value">{{ 'OK' if not agent_counts.net_down else agent_counts.net_down }}</div><div class="hint">{{ 'urządzenia odpowiadają' if not agent_counts.net_down else 'nie odpowiada' }}</div></a>
 </div>

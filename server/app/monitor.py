@@ -104,6 +104,11 @@ def init(db: Database) -> None:
         db.run("ALTER TABLE sites ADD COLUMN source TEXT NOT NULL DEFAULT ''")
     if "phone" not in cols:
         db.run("ALTER TABLE sites ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
+    if "fails" not in cols:  # kolejne nieudane sprawdzenia i czy awaria została zgłoszona e-mailem
+        db.run("ALTER TABLE sites ADD COLUMN fails INTEGER NOT NULL DEFAULT 0")
+        db.run("ALTER TABLE sites ADD COLUMN alerted INTEGER NOT NULL DEFAULT 0")
+        db.run("UPDATE sites SET alerted = 1 WHERE status = 'down' AND kind = 'client'")
+        db.run("UPDATE sites SET status = '' WHERE kind = 'lead'")  # nowe firmy nie są już monitorowane
     if "review" not in {r["name"] for r in db.all("PRAGMA table_info(site_audits)")}:
         # pełna ocena: oceny obszarów, werdykt (przebudowa / odświeżenie …), usługi, ocena wyglądu
         db.run("ALTER TABLE site_audits ADD COLUMN review TEXT NOT NULL DEFAULT ''")
@@ -226,11 +231,15 @@ def _probe(url: str, ua: str) -> tuple[bool, int | None, int | None, str]:
     return False, page.code, page.ttfb_ms, f"HTTP {page.code}"
 
 
-def check_site(db: Database, site, notify=None, retry_delays=None) -> dict:
-    """Sprawdza stronę, zapisuje wynik, przy zmianie stanu (awaria / powrót) wysyła alert.
+CONFIRM_CHECKS = 2  # awaria = 2 kolejne nieudane sprawdzenia (ok. 15 minut) — nocne restarty hostingu nie alarmują
 
-    Awaria jest potwierdzana: po nieudanej próbie agent czeka i próbuje jeszcze dwa razy (jako zwykła przeglądarka),
-    a przed alarmem sprawdza, czy to nie NAS stracił internet. Chwilowe „czkawki” serwerów nie wywołują alarmów."""
+
+def check_site(db: Database, site, notify=None, retry_delays=None) -> dict:
+    """Sprawdza stronę klienta, zapisuje wynik i stan, przy potwierdzonej awarii / powrocie wysyła alert.
+
+    Każde sprawdzenie: do 3 prób w ciągu ok. minuty (ponowne jako zwykła przeglądarka) i kontrola internetu na NAS.
+    Awaria jest zgłaszana dopiero, gdy strona nie działa w {CONFIRM_CHECKS} kolejnych sprawdzeniach (co 15 minut);
+    „strona działa” — tylko po zgłoszonej wcześniej awarii."""
     delays = RETRY_DELAYS if retry_delays is None else retry_delays
     ok, code, ms, error = _probe(site["url"], UA)
     for delay in delays:
@@ -246,27 +255,61 @@ def check_site(db: Database, site, notify=None, retry_delays=None) -> dict:
     now = now_iso()
     db.run("INSERT INTO site_checks (site_id, ts, ok, code, ms, error) VALUES (?, ?, ?, ?, ?, ?)",
            site["id"], now, 1 if ok else 0, code, ms, error)
-    new_status = "up" if ok else "down"
-    changed = site["status"] and site["status"] != new_status
-    db.run("UPDATE sites SET status = ?, status_since = CASE WHEN status = ? THEN status_since ELSE ? END,"
-           " last_check = ?, last_ms = ?, last_code = ?, last_error = ?, ssl_expires = COALESCE(?, ssl_expires) WHERE id = ?",
-           new_status, new_status, now, now, ms, code, error, expires.isoformat() if expires else None, site["id"])
-    if not site["status"] and not ok:
-        changed = True  # pierwsze sprawdzenie i od razu awaria
+    keys = site.keys()
+    fails = 0 if ok else (site["fails"] if "fails" in keys else 0) + 1
+    alerted = site["alerted"] if "alerted" in keys else 0
+    if ok:
+        new_status = "up"
+    elif fails >= CONFIRM_CHECKS:
+        new_status = "down"
+    else:
+        new_status = site["status"] or "up"  # pierwsza nieudana próba — czekamy na potwierdzenie
     name = site["name"] or site["url"]
-    notify = notify if site["kind"] == "client" else None  # e-maile o awariach tylko dla stron klientów
-    if changed:
-        if ok:
-            event(db, "up", f"{name} znów działa (HTTP {code}, {ms} ms).", site["id"])
-            if notify:
-                notify(f"Strona działa: {name}", f"{site['url']} znów odpowiada (HTTP {code}, {ms} ms).")
-        else:
-            event(db, "down", f"{name} nie działa: {error} (potwierdzone {1 + len(delays)} próbami).", site["id"])
-            if notify:
-                notify(f"AWARIA strony: {name}", f"{site['url']} nie odpowiada poprawnie: {error}.\n\n"
-                       f"Potwierdzone {1 + len(delays)} próbami w odstępie ok. minuty, internet na NAS działa.\n"
-                       "Agent sprawdza stronę co 15 minut i da znać, gdy wróci.")
+    send_down = not ok and fails >= CONFIRM_CHECKS and not alerted
+    send_up = ok and alerted
+    db.run("UPDATE sites SET status = ?, status_since = CASE WHEN status = ? THEN status_since ELSE ? END,"
+           " last_check = ?, last_ms = ?, last_code = ?, last_error = ?, ssl_expires = COALESCE(?, ssl_expires),"
+           " fails = ?, alerted = ? WHERE id = ?",
+           new_status, new_status, now, now, ms, code, error, expires.isoformat() if expires else None,
+           fails, 1 if send_down else (0 if ok else alerted), site["id"])
+    if not ok and fails == 1:
+        event(db, "problem", f"{name}: brak odpowiedzi ({error}) — sprawdzę ponownie za 15 minut, zanim zgłoszę awarię.", site["id"])
+    if send_down:
+        event(db, "down", f"{name} nie działa: {error} (potwierdzone w {fails} sprawdzeniach).", site["id"])
+        if notify:
+            notify("down", name, site["url"], error)
+    elif send_up:
+        event(db, "up", f"{name} znów działa (HTTP {code}, {ms} ms).", site["id"])
+        if notify:
+            notify("up", name, site["url"], f"HTTP {code}, {ms} ms")
+    elif ok and site["status"] == "down":
+        event(db, "up", f"{name} znów działa (HTTP {code}, {ms} ms).", site["id"])
     return {"ok": ok, "code": code, "ms": ms, "error": error, "ssl_expires": expires}
+
+
+def alert_mail(items: list[tuple]) -> tuple[str, str]:
+    """Jeden e-mail na całe sprawdzenie: (rodzaj, nazwa, adres, szczegóły) -> (temat, treść)."""
+    down = [i for i in items if i[0] == "down"]
+    up = [i for i in items if i[0] == "up"]
+    parts = []
+    if down:
+        parts.append("Nie działają (potwierdzone w 2 sprawdzeniach, ok. 15 minut przerwy):\n"
+                     + "\n".join(f"• {n} — {u} — {d}" for _, n, u, d in down))
+        if len(down) >= 3:
+            parts.append("Kilka stron przestało działać jednocześnie — to zwykle awaria lub prace serwisowe hostingu "
+                         "albo Cloudflare (błędy 52x), a nie samych stron.")
+    if up:
+        parts.append("Znów działają:\n" + "\n".join(f"• {n} — {u} ({d})" for _, n, u, d in up))
+    parts.append("Agent sprawdza strony klientów co 15 minut i da znać, gdy sytuacja się zmieni.")
+    if down and len(items) == 1:
+        subject = f"AWARIA strony: {down[0][1]}"
+    elif down:
+        subject = f"AWARIA {len(down)} stron: " + ", ".join(i[1] for i in down[:3]) + ("…" if len(down) > 3 else "")
+    elif len(up) == 1:
+        subject = f"Strona działa: {up[0][1]}"
+    else:
+        subject = f"Strony znów działają ({len(up)})"
+    return subject, "\n\n".join(parts)
 
 
 def _err(exc: Exception) -> str:
@@ -539,6 +582,10 @@ def audit_and_store(db: Database, site, ai_cfg: ai.Config | None, progress=_noop
         result = _finish({"url": site["url"]}, [{"level": "error", "text": f"Nie udało się pobrać strony: {_err(exc)}.",
                                                  "area": "Dostępność"}])
     reachable = 0 < result["facts"].get("code", 0) < 400
+    if site["kind"] == "lead":  # nowa firma: stan strony z audytu (bez stałego monitoringu)
+        bad = next((i["text"] for i in result["issues"] if i.get("area") == "Dostępność"), "")
+        db.run("UPDATE sites SET status = ?, last_check = ?, last_error = ? WHERE id = ?",
+               "up" if reachable else "down", now_iso(), "" if reachable else bad[:200], site["id"])
     rv: dict = {}
     if reachable:
         facts = result["facts"]
@@ -852,10 +899,14 @@ class Agent:
         """Zaległe sprawdzenia działania stron."""
         due = datetime.now(timezone.utc) - timedelta(seconds=CHECK_EVERY_S)
         try:
-            for site in self.db.all("SELECT * FROM sites WHERE active = 1 AND (last_check IS NULL OR last_check < ?)",
-                                    due.isoformat()):
+            alerts: list[tuple] = []
+            # tylko strony klientów — nowe firmy dostają jednorazowy raport, bez stałego monitoringu
+            for site in self.db.all("SELECT * FROM sites WHERE active = 1 AND kind = 'client'"
+                                    " AND (last_check IS NULL OR last_check < ?)", due.isoformat()):
                 self._set("checks", f"Sprawdzam, czy działa {site['name'] or site['url']}")
-                check_site(self.db, site, self.notify_alert)
+                check_site(self.db, site, lambda *a: alerts.append(a))
+            if alerts and self.notify_alert:
+                self.notify_alert(*alert_mail(alerts))
             if self.integrations:
                 self.integrations.net_tick(lambda t: self._set("checks", t))
         finally:
@@ -870,7 +921,8 @@ class Agent:
                 old = (datetime.now(timezone.utc) - timedelta(days=AUDIT_EVERY_DAYS)).isoformat()
                 site = self.db.one(
                     "SELECT s.* FROM sites s WHERE s.active = 1 AND NOT EXISTS (SELECT 1 FROM site_audits a"
-                    " WHERE a.site_id = s.id AND a.ts > ?) ORDER BY EXISTS (SELECT 1 FROM site_audits b WHERE b.site_id = s.id),"
+                    " WHERE a.site_id = s.id AND (a.ts > ? OR s.kind = 'lead'))"  # nowe firmy: jeden raport
+                    " ORDER BY EXISTS (SELECT 1 FROM site_audits b WHERE b.site_id = s.id),"
                     " s.kind = 'lead', s.id LIMIT 1", old)
                 if site:
                     audit_and_store(self.db, site, self.ai_cfg, self.progress,
@@ -910,11 +962,11 @@ class Agent:
     def overview(self) -> dict:
         """Zadania agenta i ich stan — karta „Co robi agent” w panelu."""
         db = self.db
-        sites = db.one("SELECT COUNT(*) AS n, SUM(status = 'down' AND kind = 'client') AS down, SUM(kind = 'lead') AS leads"
-                       " FROM sites WHERE active = 1")
+        sites = db.one("SELECT SUM(kind = 'client') AS n, SUM(status = 'down' AND kind = 'client') AS down,"
+                       " SUM(kind = 'lead') AS leads FROM sites WHERE active = 1")
         old = (datetime.now(timezone.utc) - timedelta(days=AUDIT_EVERY_DAYS)).isoformat()
         queue = db.one("SELECT COUNT(*) AS n FROM sites s WHERE s.active = 1 AND NOT EXISTS (SELECT 1 FROM site_audits a"
-                       " WHERE a.site_id = s.id AND a.ts > ?)", old)["n"]
+                       " WHERE a.site_id = s.id AND (a.ts > ? OR s.kind = 'lead'))", old)["n"]
         since = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
         day = db.one("SELECT (SELECT COUNT(*) FROM site_checks WHERE ts > ?) AS checks,"
                      " (SELECT COUNT(*) FROM site_audits WHERE ts > ?) AS audits,"

@@ -185,33 +185,51 @@ def test_agent_flow(env, monkeypatch):
     db = app.state.db
     site = db.one("SELECT * FROM sites")
     assert site["kind"] == "lead" and site["url"] == url + "/"
-    # monitoring: działa -> awaria (alert) -> powrót (alert)
-    alerts = []
+    # monitoring stron klientów: awaria zgłaszana dopiero po 2 nieudanych sprawdzeniach, jednym e-mailem
     monkeypatch.setattr(monitor, "RETRY_DELAYS", (0, 0))
     monkeypatch.setattr(monitor, "internet_ok", lambda: True)
+    mails = []
+    agent = monitor.Agent(db, None, lambda subj, body: mails.append((subj, body)), lambda *a: None, summary_hour=25)
 
-    def check():
-        return monitor.check_site(db, db.one("SELECT * FROM sites"), lambda s, b: alerts.append(s))
-    check()
-    Site.down = True
-    check()
-    assert alerts == [] and db.one("SELECT status FROM sites")["status"] == "down"  # strona firmy: bez e-maili
-    Site.down = False
-    check()
+    def tick():
+        db.run("UPDATE sites SET last_check = NULL")
+        agent.tick_checks()
+    tick()
+    assert db.one("SELECT COUNT(*) AS n FROM site_checks")["n"] == 0  # nowa firma: bez stałego monitoringu
     db.run("UPDATE sites SET kind = 'client'")
+    tick()
+    assert db.one("SELECT status FROM sites")["status"] == "up"
     Site.fail_next = 2  # dwie nieudane próby, trzecia udana — to nie awaria
-    assert check()["ok"] and Site.fail_next == 0 and db.one("SELECT status FROM sites")["status"] == "up"
+    tick()
+    assert Site.fail_next == 0 and db.one("SELECT status, fails FROM sites")["fails"] == 0
     Site.down = True
     monkeypatch.setattr(monitor, "internet_ok", lambda: False)  # NAS bez internetu — stan bez zmian, bez alarmu
-    assert check()["ok"] is None and db.one("SELECT status FROM sites")["status"] == "up" and alerts == []
+    tick()
+    assert db.one("SELECT status FROM sites")["status"] == "up" and mails == []
     monkeypatch.setattr(monitor, "internet_ok", lambda: True)
-    check()
-    assert "potwierdzone 3 próbami" in db.one("SELECT text FROM agent_events WHERE kind = 'down' ORDER BY id DESC")["text"]
+    tick()  # 1. nieudane sprawdzenie (np. nocny restart hostingu) — jeszcze bez alarmu
+    row = db.one("SELECT status, fails FROM sites")
+    assert row["status"] == "up" and row["fails"] == 1 and mails == []
+    assert "sprawdzę ponownie za 15 minut" in db.one("SELECT text FROM agent_events WHERE kind = 'problem' ORDER BY id DESC")["text"]
+    tick()  # 2. nieudane — potwierdzona awaria
+    assert db.one("SELECT status FROM sites")["status"] == "down" and len(mails) == 1
+    assert mails[0][0] == "AWARIA strony: Sklep ACME" and "HTTP 503" in mails[0][1]
     assert "1 nie działa" in c.get("/admin/agent").text
+    tick()  # dalej nie działa — bez kolejnych e-maili
+    assert len(mails) == 1
     Site.down = False
-    check()
-    assert alerts == ["AWARIA strony: Sklep ACME", "Strona działa: Sklep ACME"]
-    db.run("UPDATE sites SET kind = 'lead'")
+    tick()
+    assert [m[0] for m in mails] == ["AWARIA strony: Sklep ACME", "Strona działa: Sklep ACME"]
+    # krótka przerwa (1 sprawdzenie) nie daje ani alarmu, ani „strona działa”
+    Site.down = True
+    tick()
+    Site.down = False
+    tick()
+    assert len(mails) == 2
+    # kilka stron naraz -> jeden e-mail z listą i podpowiedzią o hostingu
+    subject, body = monitor.alert_mail([("down", f"S{i}", f"https://s{i}.pl/", "HTTP 521") for i in range(4)])
+    assert subject.startswith("AWARIA 4 stron: S0, S1, S2") and "hostingu" in body and body.count("•") == 4
+    db.run("UPDATE sites SET kind = 'lead', status = '', fails = 0, alerted = 0")
     # audyt + zalecenia AI + gotowy e-mail z adresem znalezionym na stronie
     cfg = ai.Config(url=app.state.settings.ai_url, model="qwen2.5:14b")
     shots_srv, shots_url = serve(Shots)
@@ -543,3 +561,16 @@ def test_audit_saved_before_ai(env, monkeypatch):
     assert seen and seen[0] == (True, True)  # przy pierwszym zapytaniu do AI audyt już był zapisany
     rows = db.all("SELECT review FROM site_audits")
     assert len(rows) == 1 and json.loads(rows[0]["review"])["by_ai"] is True
+
+
+def test_leads_get_one_report_only(env):
+    """Nowa firma: jeden raport (bez cotygodniowych audytów i monitoringu); strona klienta — co tydzień."""
+    app, url, _ = env
+    db = app.state.db
+    lead = db.run("INSERT INTO sites (url, name, kind, created_at) VALUES ('https://firma.test/', 'F', 'lead', '2026-01-01')")
+    client = db.run("INSERT INTO sites (url, name, kind, created_at) VALUES ('https://klient.test/', 'K', 'client', '2026-01-01')")
+    for sid_ in (lead, client):
+        db.run("INSERT INTO site_audits (site_id, ts, score, report) VALUES (?, '2026-01-02T00:00:00+00:00', 50, '{}')", sid_)
+    agent = monitor.Agent(db, None, lambda *a: None, lambda *a: None, summary_hour=25)
+    ov = agent.overview()
+    assert ov["audit_queue"] == 1 and ov["sites"] == 1 and ov["leads"] == 1  # tylko strona klienta do ponownej oceny
