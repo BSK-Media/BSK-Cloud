@@ -1,10 +1,17 @@
 {% import "_ui.html" as ui with context %}
+{% if site.kind == 'lead' %}
+<div class="kpis">
+  {{ ui.kpi("Wynik audytu", (audit.score ~ "/100") if audit else "—", (audit.ts|ago) if audit else "raport w kolejce", "chart") }}
+  {{ ui.kpi("Strona przy audycie", ('działa' if site.status == 'up' else ('nie odpowiada' if site.status == 'down' else '—')), site.last_error or 'nowa firma — bez stałego monitoringu', "shield") }}
+</div>
+{% else %}
 <div class="kpis">
   {{ ui.kpi("Wynik audytu", (audit.score ~ "/100") if audit else "—", (audit.ts|ago) if audit else "audyt w kolejce", "chart") }}
   {{ ui.kpi("Dostępność (7 dni)", ((week.ok * 100 / week.n)|round(1) ~ "%") if week.n else "—", (week.n ~ " sprawdzeń") if week.n else "", "shield") }}
   {{ ui.kpi("Średni czas odpowiedzi", ((week.ms|round|int) ~ " ms") if week.ms else "—", "ostatnie 7 dni", "clock") }}
   {{ ui.kpi("Certyfikat SSL", (site_ssl_days ~ " dni") if site_ssl_days is not none else "—", "do wygaśnięcia", "lock") }}
 </div>
+{% endif %}
 {% if is_admin and site.kind == 'client' %}
 <details class="card owners" {{ 'open' if not staff_ids }}>
   <summary class="card-head">{{ ui.icon("users") }}<h2>Opiekunowie strony</h2><span class="spacer"></span>
@@ -85,7 +92,7 @@
 {% if not audit %}
 <section class="card">{{ ui.empty("Agent jeszcze nie ocenił tej strony — strony czekają w kolejce (najpierw te bez żadnej oceny). Kliknij „Audytuj teraz”, żeby zacząć od razu: pełna ocena z AI na procesorze NAS może potrwać nawet godzinę.", "bot") }}</section>
 {% endif %}
-{% if recent|length > 1 %}
+{% if site.kind != 'lead' and recent|length > 1 %}
 <section class="card">
   <div class="card-head"><h2>Czas odpowiedzi — ostatnie sprawdzenia</h2></div>
   {{ charts.line_chart([("Czas odpowiedzi", recent|map(attribute='ms')|list, "#2a78d6")], "Czas odpowiedzi strony", "ms", start=(recent[0].ts|ago), end="teraz") }}

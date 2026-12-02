@@ -1578,7 +1578,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                       contact_email, now_iso())
         monitor.event(db, "site", f"Dodano stronę {name.strip() or clean} do monitoringu.", sid_)
         db.log(admin["id"], "site_added", clean)
-        in_background("pierwsze-sprawdzenie", monitor.check_site, db, db.one("SELECT * FROM sites WHERE id = ?", sid_))
+        if kind != "lead":  # nowe firmy: tylko jednorazowy raport, bez stałego monitoringu
+            in_background("pierwsze-sprawdzenie", monitor.check_site, db, db.one("SELECT * FROM sites WHERE id = ?", sid_))
         flash(request, f"Dodano {clean}. Pierwsze sprawdzenie za chwilę, audyt SEO w ciągu kilku minut.")
         return RedirectResponse(back, 303)
 

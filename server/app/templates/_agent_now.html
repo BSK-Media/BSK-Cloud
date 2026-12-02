@@ -17,9 +17,9 @@
   <section class="card">
     <div class="card-head">{{ ui.icon("list") }}<h2>Zadania agenta</h2></div>
     <ul class="agent-tasks">
-      <li><b>Pilnuje {{ ov.sites }} stron</b> — sprawdza co 15 minut, czy działają; awarię zgłasza od razu e-mailem.
+      <li><b>Pilnuje {{ ov.sites }} stron klientów</b> — sprawdza co 15 minut, czy działają; awarię potwierdzoną w dwóch sprawdzeniach zgłasza jednym e-mailem.
         {% if ov.down %}<span class="tag danger">{{ ov.down }} nie działa</span>{% endif %}</li>
-      <li><b>Pełna ocena stron</b> — raz w tygodniu: SEO, szybkość, technologia, podstrony, kontakt, wygląd ze zrzutów ekranu; werdykt (np. przebudowa) i usługi do zaproponowania.
+      <li><b>Pełna ocena stron</b> — strony klientów raz w tygodniu, nowe firmy jednorazowo: SEO, szybkość, technologia, podstrony, kontakt, wygląd ze zrzutów ekranu; werdykt (np. przebudowa) i usługi do zaproponowania.
         {% if ov.audit_queue %}<span class="tag warn">{{ ov.audit_queue }} w kolejce</span>{% endif %}</li>
       <li><b>Szuka nowych firm</b> — raz na dobę:
         {% if ov.searches %}{% for q in ov.searches %}{{ q.category }} ({{ q.city }}, do {{ q.per_day }}){{ ', ' if not loop.last }}{% endfor %}{% else %}<span class="muted">brak ustawionych wyszukiwań</span>{% endif %}.</li>
