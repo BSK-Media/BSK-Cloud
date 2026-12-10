@@ -289,6 +289,9 @@ W panelu klienta jest też **Nowy arkusz / Nowy dokument**.
 - **Wersje:** plik o tej samej nazwie w tym samym katalogu staje się nową wersją (v2, v3…), a poprzednia
   zostaje w `.wersje/`.
 - **Mój dysk:** prywatna przestrzeń administratora w `bsk-dane/klienci/_prywatne/<login>`, niewidoczna dla klientów.
+  W biurze można ją podłączyć jako dysk sieciowy w Windows (`net use M: "\\IP-NAS\bsk-dane\klienci\_prywatne\<login>"
+  /user:"BSK Group" * /persistent:yes`). Portal co 2 minuty (i przy otwarciu Mój dysk) synchronizuje spis z folderem:
+  pliki i katalogi dodane, zmienione lub usunięte w Eksploratorze pojawiają się w portalu. Nazwa udziału: `BSK_SMB_SHARE`.
 - **Kosz:** usunięte pliki (także przez klienta) można przywrócić przez 30 dni, potem znikają.
 - **Wyszukiwarka** (u góry ekranu): pliki, katalogi, klienci i kopie pracowników. Klient przeszukuje tylko swoje pliki.
 

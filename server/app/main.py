@@ -688,6 +688,154 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         thumbs.generate_async(dest, settings.thumbs_dir, fid, sha)
         return fid
 
+    # ------------------------------------------------------------------ Mój dysk <-> dysk sieciowy (SMB)
+
+    SYNC_SKIP_DIRS = {".wersje", "#recycle", "#snapshot", "@eadir", "@recycle", "$recycle.bin", "system volume information"}
+    sync_lock = threading.Lock()
+    sync_state: dict[int, dict] = {}
+
+    def sync_skip_file(name: str) -> bool:
+        n = name.casefold()
+        return (n in SKIP_NAMES or n.startswith(("~$", ".~lock", "._")) or n.startswith(".")
+                or n.endswith((".tmp", ".part", ".crdownload", ".partial")))
+
+    def file_sha(path: Path) -> str:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def sync_space(owner, min_age: float = 30) -> dict:
+        """Pliki dodane, zmienione lub usunięte bezpośrednio w folderze na NAS (dysk sieciowy w Windows)
+        trafiają do spisu portalu: katalogi, miniatury, wyszukiwarka. Pliki kopiowane w tej chwili (zmienione
+        w ostatnich `min_age` s) czekają do następnego przebiegu."""
+        base = client_dir(owner)
+        out = {"added": 0, "changed": 0, "removed": 0, "folders": 0, "skipped": False}
+        if not base.is_dir():
+            return out
+        with sync_lock:
+            folders = {r["id"]: r for r in db.all("SELECT * FROM folders WHERE owner_id = ?", owner["id"])}
+            path2folder: dict[str, int] = {}
+            for fid, f in folders.items():
+                try:
+                    path2folder[folder_dir(owner, f).relative_to(base).as_posix().casefold()] = fid
+                except ValueError:
+                    pass
+            known = {r["rel_path"]: r for r in db.all(
+                "SELECT * FROM files WHERE client_id = ? AND deleted_at IS NULL", owner["id"])}
+            seen: set[str] = set()
+            quiet: list[tuple] = []
+            now = time.time()
+            for dirpath, dirnames, filenames in os.walk(base):
+                d = Path(dirpath)
+                reld = d.relative_to(base).as_posix()
+                reld = "" if reld == "." else reld
+                # katalogi systemowe i o nazwach, których portal nie zapisze tak samo, zostają poza spisem
+                dirnames[:] = [x for x in dirnames if not x.startswith((".", "@", "#", "$"))
+                               and x.casefold() not in SYNC_SKIP_DIRS and storage.safe_name(x, "katalog") == x]
+                folder_id = None
+                if reld:
+                    folder_id = path2folder.get(reld.casefold())
+                    if folder_id is None:
+                        parent = path2folder.get(reld.rpartition("/")[0].casefold()) if "/" in reld else None
+                        folder_id = db.run("INSERT INTO folders (owner_id, parent_id, name, created_by, created_at)"
+                                           " VALUES (?, ?, ?, ?, ?)", owner["id"], parent, d.name[:80], owner["id"], now_iso())
+                        path2folder[reld.casefold()] = folder_id
+                        out["folders"] += 1
+                for fn in filenames:
+                    if sync_skip_file(fn):
+                        continue
+                    p = d / fn
+                    rel = p.relative_to(settings.clients_dir).as_posix()
+                    try:
+                        st = p.stat()
+                    except OSError:
+                        continue
+                    seen.add(rel)
+                    row = known.get(rel)
+                    if row is None:
+                        if now - st.st_mtime < min_age:
+                            continue  # kopiowanie jeszcze trwa
+                        try:
+                            sha = file_sha(p)
+                        except OSError:
+                            continue
+                        fid = db.run("INSERT INTO files (client_id, rel_path, original_name, size, sha256, uploaded_by,"
+                                     " uploaded_at, note, folder_id, disk_mtime) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                     owner["id"], rel, fn, st.st_size, sha, owner["id"], now_iso(),
+                                     "dodany przez dysk sieciowy", folder_id, st.st_mtime)
+                        thumbs.generate_async(p, settings.thumbs_dir, fid, sha)
+                        out["added"] += 1
+                    elif row["size"] != st.st_size or (row["disk_mtime"] is not None
+                                                        and abs(row["disk_mtime"] - st.st_mtime) > 2):
+                        if now - st.st_mtime < min_age:
+                            continue
+                        try:
+                            sha = file_sha(p)
+                        except OSError:
+                            continue
+                        if sha != row["sha256"]:
+                            db.run("UPDATE files SET size = ?, sha256 = ?, modified_at = ?, modified_by = ?, disk_mtime = ?"
+                                   " WHERE id = ?", st.st_size, sha, now_iso(), owner["id"], st.st_mtime, row["id"])
+                            thumbs.remove(settings.thumbs_dir, row["id"])
+                            thumbs.generate_async(p, settings.thumbs_dir, row["id"], sha)
+                            out["changed"] += 1
+                        else:
+                            quiet.append((st.st_mtime, row["id"]))
+                    elif row["disk_mtime"] is None:
+                        quiet.append((st.st_mtime, row["id"]))
+            if quiet:
+                with db.conn() as c:
+                    c.executemany("UPDATE files SET disk_mtime = ? WHERE id = ?", quiet)
+            missing = [r for rel, r in known.items() if rel not in seen and not (settings.clients_dir / rel).exists()]
+            if len(missing) > 20 and len(missing) > len(known) // 2:
+                # np. niepodłączony dysk — nie usuwamy połowy spisu naraz
+                log.warning("Synchronizacja %s: brakuje %d z %d plików — pomijam usuwanie", base, len(missing), len(known))
+                out["skipped"] = True
+            else:
+                for r in missing:
+                    purge_file(r)
+                    out["removed"] += 1
+                # katalogi usunięte w Eksploratorze (puste w spisie)
+                for _ in range(8):
+                    gone = [f for f in db.all("SELECT * FROM folders WHERE owner_id = ?", owner["id"])
+                            if not folder_dir(owner, f).is_dir()
+                            and not db.one("SELECT 1 FROM files WHERE folder_id = ? AND deleted_at IS NULL", f["id"])
+                            and not db.one("SELECT 1 FROM folders WHERE parent_id = ?", f["id"])]
+                    if not gone:
+                        break
+                    for f in gone:
+                        db.run("DELETE FROM folders WHERE id = ?", f["id"])
+            if out["added"] or out["changed"] or out["removed"]:
+                db.log(owner["id"], "disk_sync", f"+{out['added']} ~{out['changed']} -{out['removed']}")
+            sync_state[owner["id"]] = {"at": now_iso(), **out}
+            return out
+
+    def sync_private_drives() -> None:
+        for admin in db.all("SELECT * FROM users WHERE role = 'admin' AND active = 1"):
+            try:
+                sync_space(admin)
+            except Exception:  # noqa: BLE001 — synchronizacja nie może zatrzymać portalu
+                log.exception("Synchronizacja Mój dysk: %s", admin["username"])
+
+    def sync_soon(owner) -> None:
+        """Przy otwarciu Mój dysk: szybka synchronizacja w tle (najwyżej co 20 s)."""
+        last = sync_state.get(owner["id"], {}).get("at", "")
+        if last and (datetime.now(timezone.utc) - datetime.fromisoformat(last)).total_seconds() < 20:
+            return
+        sync_state.setdefault(owner["id"], {})["at"] = now_iso()
+        threading.Thread(target=lambda: sync_space(owner), name="sync-moj-dysk", daemon=True).start()
+
+    app.state.sync_space = sync_space
+    if os.environ.get("BSK_DISK_SYNC", "1") == "1":
+        def _sync_loop():
+            time.sleep(60)
+            while True:
+                sync_private_drives()
+                time.sleep(120)
+        threading.Thread(target=_sync_loop, name="sync-moj-dysk-petla", daemon=True).start()
+
     def file_for(user, file_id: int):
         f = db.one("SELECT * FROM files WHERE id = ? AND deleted_at IS NULL", file_id)
         if not f or (user["role"] != "admin" and f["client_id"] != sid(user)
@@ -1089,11 +1237,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/admin/my", response_class=HTMLResponse)
     def my_drive(request: Request, folder: int | None = None, show: int = 0):
         admin = require_user(request, "admin")
+        sync_soon(admin)
         space = space_ctx(admin, folder, show)
         used = db.one("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b FROM files WHERE client_id = ?"
                       " AND deleted_at IS NULL", admin["id"])
         return render(request, "my_drive.html", space=space, base_url="/admin/my", upload_action="/admin/my/upload",
-                      used=used, nav="my", folder_path=client_dir(admin).as_posix().replace(settings.data_dir.as_posix(), "", 1))
+                      used=used, nav="my", folder_path=client_dir(admin).as_posix().replace(settings.data_dir.as_posix(), "", 1),
+                      disk_sync=sync_state.get(admin["id"]), smb_path=client_dir(admin).relative_to(settings.data_dir).as_posix(),
+                      smb_share=os.environ.get("BSK_SMB_SHARE", "bsk-dane"))
 
     @app.post("/admin/my/upload")
     def my_upload(

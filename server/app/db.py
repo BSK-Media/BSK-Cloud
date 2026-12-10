@@ -187,6 +187,7 @@ CREATE TABLE IF NOT EXISTS install_links (
 
 # Kolumny dodane po pierwszej wersji — dokładane do istniejącej bazy przy starcie.
 MIGRATIONS = [
+    ("files", "disk_mtime", "REAL"),  # czas zmiany pliku na dysku — synchronizacja z dyskiem sieciowym (Mój dysk)
     ("devices", "update_offered", "TEXT NOT NULL DEFAULT ''"),   # wersja zaproponowana do automatycznej aktualizacji
     ("devices", "update_offered_at", "TEXT"),
     ("users", "quota_mb", "INTEGER NOT NULL DEFAULT 0"),
