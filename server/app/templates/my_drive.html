@@ -4,6 +4,13 @@
 {% block heading %}Mój dysk{% endblock %}
 {% block subtitle %}<div class="subtitle">Prywatna przestrzeń — widzisz ją tylko Ty · {{ used.n }} plików, {{ used.b|size }} · folder na NAS <code>bsk-dane{{ folder_path }}</code></div>{% endblock %}
 {% block content %}
+<details class="card smb-info">
+  <summary class="small">{{ ui.icon("drive") }} Dysk sieciowy w Windows{% if disk_sync and disk_sync.get('added') is not none %} · synchronizacja {{ disk_sync.at|ago }}{% if disk_sync.added or disk_sync.changed or disk_sync.removed %}: +{{ disk_sync.added }} / zmienionych {{ disk_sync.changed }} / usuniętych {{ disk_sync.removed }}{% endif %}{% endif %}</summary>
+  <p class="small mt">W biurze ten folder możesz podłączyć jako dysk w „Ten komputer” — pliki dodane, zmienione lub usunięte w Eksploratorze
+    pojawiają się tu w ciągu ok. 2 minut (od razu po otwarciu tej strony), a pliki wrzucone tutaj widać od razu na dysku sieciowym.</p>
+  <pre class="code-snippet">net use M: "\\{{ nas_host }}\{{ smb_share }}\{{ smb_path|replace('/', '\\') }}" /user:"BSK Group" * /persistent:yes</pre>
+  <p class="hint">Polecenie w PowerShellu na swoim komputerze; zapyta o hasło do konta NAS. Pliki tymczasowe (~$…, .tmp) i kopiowane w tej chwili czekają do następnego przebiegu.</p>
+</details>
 <section class="card">
   {{ browser(space, user, csrf, base_url, can_manage=True, show_source=False) }}
 </section>

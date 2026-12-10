@@ -1552,3 +1552,55 @@ def test_client_profile_shared_with_staff(app, admin):
     # odebranie dostępu
     admin.post(f"/admin/clients/{cid}/opiekunowie", data={"csrf": tok})
     assert olaf.get(f"/admin/clients/{cid}").status_code == 404 and olaf.get(f"/files/{fid}/download").status_code == 404
+
+
+def test_private_drive_syncs_with_network_share(app, admin):
+    """Mój dysk: pliki i katalogi dodane / zmienione / usunięte w folderze na NAS (dysk sieciowy) trafiają do portalu."""
+    import os as _os
+    import time as _time
+    db = app.state.db
+    owner = db.one("SELECT * FROM users WHERE username = 'admin'")
+    base = app.state.settings.clients_dir / "_prywatne" / "admin"
+    (base / "Archiwum 2025" / "Faktury").mkdir(parents=True)
+    (base / "oferta.pdf").write_bytes(b"%PDF oferta")
+    (base / "Archiwum 2025" / "Faktury" / "fv-01.pdf").write_bytes(b"%PDF fv")
+    (base / "~$roboczy.docx").write_bytes(b"lock")  # plik tymczasowy Worda — pomijany
+    (base / "kopiowany-teraz.zip").write_bytes(b"...")
+    old = _time.time() - 300
+    for p in (base / "oferta.pdf", base / "Archiwum 2025" / "Faktury" / "fv-01.pdf"):
+        _os.utime(p, (old, old))
+    r = app.state.sync_space(owner)
+    assert r["added"] == 2 and r["folders"] == 2  # „kopiowany-teraz.zip” czeka, aż kopiowanie się skończy
+    names = {f["original_name"]: f for f in db.all("SELECT * FROM files WHERE client_id = ?", owner["id"])}
+    assert set(names) == {"oferta.pdf", "fv-01.pdf"}
+    fak = db.one("SELECT * FROM folders WHERE owner_id = ? AND name = 'Faktury'", owner["id"])
+    assert names["fv-01.pdf"]["folder_id"] == fak["id"] and fak["parent_id"]
+    page = admin.get("/admin/my").text
+    assert "Archiwum 2025" in page and "oferta.pdf" in page and "Dysk sieciowy w Windows" in page
+    assert admin.get(f"/admin/my?folder={fak['id']}").text.count("fv-01.pdf") >= 1
+    assert admin.get(f"/files/{names['oferta.pdf']['id']}/download").content == b"%PDF oferta"
+    # drugi przebieg bez zmian nic nie robi; zmiana treści -> nowe dane pliku; usunięcie -> znika z portalu
+    assert app.state.sync_space(owner) == {"added": 0, "changed": 0, "removed": 0, "folders": 0, "skipped": False}
+    (base / "oferta.pdf").write_bytes(b"%PDF oferta v2 - dluzsza")
+    _os.utime(base / "oferta.pdf", (old + 10, old + 10))
+    (base / "Archiwum 2025" / "Faktury" / "fv-01.pdf").unlink()
+    (base / "Archiwum 2025" / "Faktury").rmdir()
+    r = app.state.sync_space(owner)
+    assert r["changed"] == 1 and r["removed"] == 1
+    assert db.one("SELECT size FROM files WHERE original_name = 'oferta.pdf'")["size"] == len(b"%PDF oferta v2 - dluzsza")
+    assert not db.one("SELECT 1 FROM folders WHERE name = 'Faktury'")
+    assert db.one("SELECT 1 FROM folders WHERE name = 'Archiwum 2025'")  # katalog z dysku zostaje
+    # plik wrzucony przez portal leży w tym samym folderze — widać go na dysku sieciowym i nie jest dublowany
+    tok = csrf_of(admin, "/admin/my")
+    admin.post("/admin/my/upload", data={"csrf": tok, "note": ""}, files={"files": ("z-portalu.txt", b"hej", "text/plain")})
+    assert (base / "z-portalu.txt").read_bytes() == b"hej"
+    assert app.state.sync_space(owner)["added"] == 0
+    # niepodłączony dysk (brak większości plików) nie czyści spisu
+    for i in range(30):
+        (base / f"f{i}.txt").write_bytes(b"x")
+        _os.utime(base / f"f{i}.txt", (old, old))
+    app.state.sync_space(owner)
+    for i in range(30):
+        (base / f"f{i}.txt").unlink()
+    assert app.state.sync_space(owner)["skipped"] is True
+    assert db.one("SELECT COUNT(*) AS n FROM files WHERE client_id = ?", owner["id"])["n"] >= 30
