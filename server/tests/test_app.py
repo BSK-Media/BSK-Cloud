@@ -1604,3 +1604,37 @@ def test_private_drive_syncs_with_network_share(app, admin):
         (base / f"f{i}.txt").unlink()
     assert app.state.sync_space(owner)["skipped"] is True
     assert db.one("SELECT COUNT(*) AS n FROM files WHERE client_id = ?", owner["id"])["n"] >= 30
+
+
+def test_reply_to_specific_message(app, admin):
+    """Odpowiedź na konkretną wiadomość (jak w Messengerze): cytat w rozmowie, na żywo i bez dostępu do cudzych wątków."""
+    db = app.state.db
+    create_client_account(admin, "derclinic", "KlientHaslo1")
+    create_client_account(admin, "inny", "KlientHaslo2")
+    cid = db.one("SELECT id FROM users WHERE username = 'derclinic'")["id"]
+    other = db.one("SELECT id FROM users WHERE username = 'inny'")["id"]
+    k = TestClient(app)
+    login(k, "derclinic", "KlientHaslo1")
+    change_pw(k, "KlientHaslo1")
+    ktok = csrf_of(k, "/files")
+    k.post("/files/message", data={"body": "Umówiłam wizytę na 14.12, nie widzę jej w panelu.", "csrf": ktok})
+    k.post("/files/message", data={"body": "Jakie mamy kategorie usług?", "csrf": ktok})
+    first = db.one("SELECT id FROM messages WHERE body LIKE 'Umówiłam%'")["id"]
+    db.run("INSERT INTO messages (client_id, author_id, body, created_at) VALUES (?, ?, 'cudza', '2026-01-01')", other, other)
+    foreign = db.one("SELECT id FROM messages WHERE body = 'cudza'")["id"]
+    tok = csrf_of(admin, f"/admin/clients/{cid}")
+    admin.post(f"/admin/clients/{cid}/message", data={"body": "Wizyty przyszłe pokazują 7 dni — sprawdzę.", "reply_to": first, "csrf": tok})
+    admin.post(f"/admin/clients/{cid}/message", data={"body": "Bez cytatu", "reply_to": foreign, "csrf": tok})
+    reply = db.one("SELECT * FROM messages WHERE body LIKE 'Wizyty przyszłe%'")
+    assert reply["reply_to"] == first
+    assert db.one("SELECT reply_to FROM messages WHERE body = 'Bez cytatu'")["reply_to"] is None  # cudzy wątek
+    th = k.get(f"/api/thread/{cid}").json()["messages"]
+    r = next(m for m in th if m["id"] == reply["id"])
+    assert r["reply"] == {"id": first, "author": "Jan", "body": "Umówiłam wizytę na 14.12, nie widzę jej w panelu."}
+    assert all(m["reply"] is None for m in th if m["id"] != reply["id"])
+    page = k.get("/files").text
+    assert f'href="#m-{first}"' in page and f'id="m-{first}"' in page and "data-reply" in page and "Odpowiadasz na" in page
+    # klient odpowiada na wiadomość BSK Media
+    k.post("/files/message", data={"body": "Dziękuję!", "reply_to": reply["id"], "csrf": ktok})
+    assert db.one("SELECT reply_to FROM messages WHERE body = 'Dziękuję!'")["reply_to"] == reply["id"]
+    assert "Wizyty przyszłe pokazują 7 dni" in admin.get(f"/admin/clients/{cid}").text
