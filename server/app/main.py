@@ -850,13 +850,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(404, "Plik nie istnieje na dysku.")
         return f, path
 
-    def add_message(client_id: int, author, body: str) -> None:
+    MSG_SQL = ("SELECT m.*, u.display_name, u.username, u.role, r.body AS reply_body,"
+               " COALESCE(NULLIF(ru.display_name, ''), ru.username) AS reply_author"
+               " FROM messages m JOIN users u ON u.id = m.author_id"
+               " LEFT JOIN messages r ON r.id = m.reply_to AND r.client_id = m.client_id"
+               " LEFT JOIN users ru ON ru.id = r.author_id")
+
+    def add_message(client_id: int, author, body: str, reply_to: int | None = None) -> None:
         body = body.strip()
         if not body:
             return
+        if reply_to and not db.one("SELECT 1 FROM messages WHERE id = ? AND client_id = ?", reply_to, client_id):
+            reply_to = None  # odpowiedź tylko na wiadomość z tej samej rozmowy
         db.run(
-            "INSERT INTO messages (client_id, author_id, body, created_at) VALUES (?, ?, ?, ?)",
-            client_id, author["id"], body[:5000], now_iso(),
+            "INSERT INTO messages (client_id, author_id, body, created_at, reply_to) VALUES (?, ?, ?, ?, ?)",
+            client_id, author["id"], body[:5000], now_iso(), reply_to or None,
         )
 
     def mark_seen(user, client_id: int) -> None:
@@ -897,7 +905,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def message_json(m, user) -> dict:
         name = m["display_name"] or m["username"]
         return {"id": m["id"], "mine": m["author_id"] == user["id"], "author": name, "initials": _initials(name),
-                "agency": m["role"] in ("admin", "staff"), "time": _local_dt(m["created_at"]), "body": m["body"]}
+                "agency": m["role"] in ("admin", "staff"), "time": _local_dt(m["created_at"]), "body": m["body"],
+                "reply": {"id": m["reply_to"], "author": m["reply_author"] or "", "body": (m["reply_body"] or "")[:160]}
+                if m["reply_to"] and m["reply_body"] is not None else None}
 
     def notify_client(client, subject: str, lines: list[str]) -> None:
         """E-mail do klienta i osób z jego firmy (każda z podanym e-mailem i włączonymi powiadomieniami)."""
@@ -907,11 +917,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             "Otwórz strefę klienta", throttle_key=f"client:{person['id']}")
 
     def thread(client_id: int):
-        return db.all(
-            "SELECT m.*, u.display_name, u.username, u.role FROM messages m"
-            " JOIN users u ON u.id = m.author_id WHERE m.client_id = ? ORDER BY m.created_at, m.id",
-            client_id,
-        )
+        return db.all(MSG_SQL + " WHERE m.client_id = ? ORDER BY m.created_at, m.id", client_id)
 
     def client_files(client_id: int, folder_id: int | None | str = "all"):
         """Pliki przestrzeni: wszystkie (folder_id='all'), z katalogu głównego (None) albo z danego katalogu."""
@@ -1198,12 +1204,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return RedirectResponse(space_url(user, owner["id"], folder_id), 303)
 
     @app.post("/files/message")
-    def client_message(request: Request, body: str = Form(...), csrf: str = Form("")):
+    def client_message(request: Request, body: str = Form(...), reply_to: int | None = Form(None), csrf: str = Form("")):
         check_csrf(request, csrf)
         user = require_user(request, "client")
         owner = space_of(user)
         if body.strip():
-            add_message(owner["id"], user, body)
+            add_message(owner["id"], user, body, reply_to)
             mark_seen(user, owner["id"])
             notify_client_team(
                 owner["id"],
@@ -2652,10 +2658,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return RedirectResponse(space_url(admin, client_id, folder_id), 303)
 
     @app.post("/admin/clients/{client_id}/message")
-    def admin_message(request: Request, client_id: int, body: str = Form(...), csrf: str = Form("")):
+    def admin_message(request: Request, client_id: int, body: str = Form(...), reply_to: int | None = Form(None),
+                      csrf: str = Form("")):
         check_csrf(request, csrf)
         admin, client = client_access(request, client_id)
-        add_message(client_id, admin, body)
+        add_message(client_id, admin, body, reply_to)
         mark_seen(admin, client_id)
         if body.strip():
             notify_client(client, "Nowa wiadomość od BSK Media", [body.strip()[:1500]])
@@ -3500,8 +3507,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if user["role"] != "admin" and sid(user) != client_id and not (user["role"] == "staff" and manages(user, client_id)):
             raise HTTPException(403, "Brak dostępu.")
         rows = db.all(
-            "SELECT m.*, u.display_name, u.username, u.role FROM messages m JOIN users u ON u.id = m.author_id"
-            " WHERE m.client_id = ? AND m.id > ? ORDER BY m.id LIMIT 200", client_id, after,
+            MSG_SQL + " WHERE m.client_id = ? AND m.id > ? ORDER BY m.id LIMIT 200", client_id, after,
         )
         if visible:
             mark_seen(user, client_id)
